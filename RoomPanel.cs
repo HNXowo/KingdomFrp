@@ -9,6 +9,8 @@ namespace KingdomFrp
     // This canvas is only active while the game's networking menu is open.
     internal sealed class RoomPanel
     {
+        const string LastAddress = "KingdomFrp.LastJoinAddress";
+        const string LastPort = "KingdomFrp.LastJoinPort";
         internal readonly GameObject Root;
         internal readonly InputField Address, Port, LocalPort;
         internal readonly Button Host, Join, Confirm;
@@ -76,11 +78,26 @@ namespace KingdomFrp
 
         internal void ShowJoin()
         {
-            Port.text = string.Empty;
+            Address.text = PlayerPrefs.GetString(LastAddress, string.Empty);
+            Port.text = PlayerPrefs.GetString(LastPort, string.Empty);
             hostFields.gameObject.SetActive(false);
             fields.gameObject.SetActive(true);
             SetStatus("");
             Address.ActivateInputField();
+        }
+
+        internal void RememberJoin(string address, ushort port)
+        {
+            try
+            {
+                PlayerPrefs.SetString(LastAddress, address);
+                PlayerPrefs.SetString(LastPort, port.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                PlayerPrefs.Save();
+            }
+            catch (Exception e)
+            {
+                Plugin.LogSource.LogWarning("无法保存上次连接的地址：" + e.Message);
+            }
         }
 
         internal void SetStatus(string value)
