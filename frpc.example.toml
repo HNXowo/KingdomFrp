@@ -1,3 +1,4 @@
+# 房主端的 UDP 转发示例。localPort 对应游戏内的建房端口。
 serverAddr = "YOUR_FRPS_HOST"
 serverPort = 7000
 auth.method = "token"
