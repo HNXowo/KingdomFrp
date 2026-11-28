@@ -1,3 +1,4 @@
+# 使用游戏目录内的互操作程序集编译插件。
 param([string]$GameDir = (Split-Path $PSScriptRoot))
 $ErrorActionPreference = 'Stop'
 $interop = Join-Path $GameDir 'BepInEx/interop'
