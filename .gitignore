@@ -1,0 +1,7 @@
+frpc.toml
+frps.toml
+host.json
+*.log
+*.tmp
+*.zip
+frp/*.exe

@@ -1,0 +1,4 @@
+bindPort = 7000
+auth.method = "token"
+auth.token = "REPLACE_WITH_YOUR_FRPS_TOKEN"
+allowPorts = [{ single = 37200 }]

@@ -1,0 +1,11 @@
+serverAddr = "YOUR_FRPS_HOST"
+serverPort = 7000
+auth.method = "token"
+auth.token = "REPLACE_WITH_YOUR_FRPS_TOKEN"
+
+[[proxies]]
+name = "kingdom-two-crowns"
+type = "udp"
+localIP = "127.0.0.1"
+localPort = 37200
+remotePort = 37200
