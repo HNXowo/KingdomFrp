@@ -7,6 +7,7 @@ namespace KingdomFrp
 {
     internal static class Endpoint
     {
+        // 联机地址支持标准 IPv4 地址和域名。
         internal static bool ValidServer(string server)
         {
             if (IPAddress.TryParse(server, out var ip))
