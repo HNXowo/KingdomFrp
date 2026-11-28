@@ -11,7 +11,7 @@ using UnityEngine;
 
 namespace KingdomFrp
 {
-    [BepInPlugin("kingdom.frp.direct", "Kingdom FRP", "0.3.0")]
+    [BepInPlugin("kingdom.frp.direct", "Kingdom FRP", "0.3.1")]
     public sealed class Plugin : BasePlugin
     {
         internal static ManualLogSource LogSource;
@@ -253,6 +253,7 @@ namespace KingdomFrp
             var address = panel.Address.text.Trim();
             if (!Endpoint.ValidServer(address)) throw new FormatException("请输入有效的 IP 地址。");
             var port = Endpoint.Port(panel.Port.text);
+            panel.RememberJoin(address, port);
             if (IPAddress.TryParse(address, out var ip))
             {
                 Connect(ip, port);
