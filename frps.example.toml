@@ -1,3 +1,4 @@
+# 公网服务器配置示例。allowPorts 指定允许玩家连接的映射端口。
 bindPort = 7000
 auth.method = "token"
 auth.token = "REPLACE_WITH_YOUR_FRPS_TOKEN"
