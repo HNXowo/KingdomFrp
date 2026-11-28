@@ -1,16 +1,14 @@
 # KingdomFrp
 
-[简体中文](README.zh-CN.md) · [Download the Windows ZIP](https://github.com/HNXowo/KingdomFrp/releases/download/v0.3.0/KingdomFrp-2.4.3-Windows-x64.zip)
+《王国：两位君主》局域网与 FRP 联机 Mod，适用于 Windows 64 位游戏 2.4.3。
 
-LAN and FRP co-op for **Kingdom Two Crowns 2.4.3** on Windows x64.
+## 安装
 
-## Install
+双方[下载联机包](https://github.com/HNXowo/KingdomFrp/releases/latest/download/KingdomFrp-2.4.3-Windows-x64.zip)，解压到游戏根目录（`KingdomTwoCrowns.exe` 所在的文件夹），然后正常启动游戏。
 
-Both players extract the ZIP into the game folder that contains `KingdomTwoCrowns.exe`, then launch the game normally.
+## 联机
 
-## Play
+进入岛屿后，打开暂停菜单里的「联机」。
 
-On an island, pause the game and open the networking menu.
-
-- **Host (建房)** — Pick a local UDP port (default `37200`) and select **确认**. For internet play, forward this port through your FRP tunnel.
-- **Join (加入)** — Enter the host’s LAN IP and port, or the FRP server’s public address and mapped port. Select **确认** to connect.
+- **建房**：本地 UDP 端口默认是 `37200`，可以修改。点「确认」建房。使用 FRP 时，将 UDP 隧道转发到这个端口。
+- **加入**：填写房主的局域网 IP 和端口，或 FRP 服务器的公网地址和映射端口，点「确认」。首次打开时两栏为空，下次会自动填入上一次确认的地址和端口。点「取消」会放弃本次编辑。
