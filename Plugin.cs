@@ -3,6 +3,9 @@ using System.Net;
 using System.Net.Sockets;
 using System.Threading.Tasks;
 using System.IO;
+using System.Diagnostics;
+using System.Threading;
+using Il2CppInterop.Runtime.Attributes;
 using BepInEx;
 using BepInEx.Unity.IL2CPP;
 using BepInEx.Logging;
@@ -11,20 +14,31 @@ using UnityEngine;
 
 namespace KingdomFrp
 {
-    [BepInPlugin("kingdom.frp.direct", "Kingdom FRP", "0.3.1")]
+    [BepInPlugin("kingdom.frp.direct", "Kingdom FRP", "0.3.2")]
     public sealed class Plugin : BasePlugin
     {
         internal static ManualLogSource LogSource;
         public override void Load()
         {
             LogSource = Log;
-            var build = File.ReadAllLines(Path.Combine(Paths.GameRootPath, "BuildInfo.txt"));
+            var buildPath = Path.Combine(Paths.GameRootPath, "BuildInfo.txt");
+            if (!File.Exists(buildPath))
+            {
+                Log.LogWarning("Cannot verify game revision: BuildInfo.txt is missing.");
+                return;
+            }
+            var build = File.ReadAllLines(buildPath);
             if (Array.IndexOf(build, "Revision: 23537") < 0)
             {
                 Log.LogWarning("FRP plugin requires game revision 23537.");
                 return;
             }
-            new Harmony("kingdom.frp.direct").PatchAll(typeof(Plugin).Assembly);
+            var harmony = new Harmony("kingdom.frp.direct");
+            harmony.CreateClassProcessor(typeof(FrpPort)).Patch();
+            // Some native game paths construct the transport after the router's first call.
+            // A failed optional hook must not stop the UI or the router hook loading.
+            try { harmony.CreateClassProcessor(typeof(FrpTransport)).Patch(); }
+            catch (Exception e) { Log.LogWarning("Transport hook unavailable: " + e.Message); }
             AddComponent<RoomMenu>();
             Log.LogInfo("FRP menu loaded");
         }
@@ -33,143 +47,217 @@ namespace KingdomFrp
     [HarmonyPatch(typeof(UNetRouter), nameof(UNetRouter.ConnectToIP), typeof(string), typeof(int))]
     internal static class FrpPort
     {
-        internal static string Address;
-        internal static int Port;
-        internal static float Until;
-        static void Prefix(string __0, ref int __1)
+        internal static JoinAttempt Current;
+
+        static void Prefix(UNetRouter __instance, string __0, ref int __1)
         {
-            if (Address != __0 || Time.realtimeSinceStartup > Until) return;
-            __1 = Port;
-            Address = null;
-            Plugin.LogSource.LogInfo($"Joining FRP endpoint {__0}:{__1}/udp");
+            var attempt = Current;
+            if (attempt == null || !attempt.Matches(__0, Time.realtimeSinceStartup)) return;
+            attempt.Router = __instance.Pointer;
+            __1 = attempt.Port;
+            Plugin.LogSource.LogInfo($"KingdomFrp router dispatch: {attempt.Address}:{__1}/udp");
+        }
+    }
+
+    [HarmonyPatch(typeof(CustomNetworkConnection), MethodType.Constructor, typeof(ushort), typeof(string), typeof(bool))]
+    internal static class FrpTransport
+    {
+        static void Prefix(ref ushort __0, string __1, bool __2, out JoinAttempt __state)
+        {
+            __state = null;
+            var attempt = FrpPort.Current;
+            if (__2 || attempt == null || !attempt.Matches(__1, Time.realtimeSinceStartup)) return;
+            __state = attempt;
+            __0 = attempt.Port;
+        }
+
+        static void Postfix(CustomNetworkConnection __instance, JoinAttempt __state)
+        {
+            if (__state == null) return;
+            __state.Transport = __instance.Pointer;
+            Plugin.LogSource.LogInfo($"KingdomFrp client transport: {__state.Address}:{__state.Port}/udp");
         }
     }
 
     public sealed class RoomMenu : MonoBehaviour
     {
         internal const ushort DefaultPort = 37200;
-        ushort listeningPort;
         public RoomMenu(IntPtr ptr) : base(ptr) { }
+
         Menu menu;
         RoomPanel panel;
         CustomNetworkConnection listener;
+        IntPtr hostRouter;
+        JoinAttempt joining;
         float nextCheck;
-        bool pending;
-        System.Diagnostics.Process forwarder;
-
-
-        string sessionConfig;
-        readonly string profileFile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "KingdomFrp", "host.json");
         Task<IPAddress[]> lookup;
         float lookupUntil;
         ushort lookupPort;
+        ushort listeningPort;
+        string notice = "";
 
+        Process forwarder;
+        RelayStatus relayStatus;
+        string sessionConfig;
+        readonly string profileFile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "KingdomFrp", "host.json");
+
+        [HideFromIl2Cpp]
         void StartForwarder()
         {
             var dir = Path.Combine(Paths.GameRootPath, "KingdomFrp");
             var config = Path.Combine(dir, "frpc.toml");
-
-            if (File.Exists(profileFile))
+            string proxy;
+            // Explicit TOML wins; do not silently replace its target or its public port.
+            if (File.Exists(config))
             {
-                var profile = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(profileFile));
-                if (profile["serverAddr"] == null) return;
-                config = profileFile;
-                // Settings saved by 0.2 contain one UDP proxy. Retarget that proxy for this session.
-                var proxy = profile["proxies"][0];
-                if ((int)proxy["localPort"] != listeningPort)
-                {
-                    proxy["localPort"] = (int)listeningPort;
-                    sessionConfig = Path.Combine(Path.GetDirectoryName(profileFile), Guid.NewGuid() + ".json");
-                    File.WriteAllText(sessionConfig, profile.ToJsonString());
-                    config = sessionConfig;
-                }
+                proxy = RelayConfig.CheckTomlLocalPort(File.ReadAllText(config), listeningPort);
             }
-            if (!File.Exists(config)) return;
-            var start = new System.Diagnostics.ProcessStartInfo {
+            else if (File.Exists(profileFile))
+            {
+                var json = RelayConfig.RetargetLegacy(File.ReadAllText(profileFile), listeningPort, out proxy);
+                sessionConfig = Path.Combine(Path.GetDirectoryName(profileFile), "room-" + Guid.NewGuid() + ".json");
+                File.WriteAllText(sessionConfig, json);
+                config = sessionConfig;
+            }
+            else
+            {
+                relayStatus = null;
+                return;
+            }
+
+            var start = new ProcessStartInfo
+            {
                 FileName = Path.Combine(dir, "frp", "frpc.exe"),
                 WorkingDirectory = dir,
-
                 UseShellExecute = false,
-                CreateNoWindow = true
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
             };
             start.ArgumentList.Add("-c");
             start.ArgumentList.Add(config);
-            forwarder = System.Diagnostics.Process.Start(start);
-
+            var output = new RelayStatus(proxy);
+            relayStatus = output;
+            var process = new Process { StartInfo = start };
+            forwarder = process;
+            process.OutputDataReceived += (_, e) => output.Observe(e.Data);
+            process.ErrorDataReceived += (_, e) => output.Observe(e.Data);
+            if (!process.Start()) throw new InvalidOperationException("未能启动 frpc。");
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
         }
 
         void StopForwarder()
         {
-            try { if (forwarder != null && !forwarder.HasExited) { forwarder.Kill(); forwarder.WaitForExit(1000); } }
-            catch (InvalidOperationException) { }
+            var process = forwarder;
+            forwarder = null;
+            try
+            {
+                if (process != null && !process.HasExited)
+                {
+                    process.Kill();
+                    if (!process.WaitForExit(1000))
+                        Plugin.LogSource.LogWarning("Timed out waiting for frpc to stop.");
+                }
+            }
+            catch (Exception e) { Plugin.LogSource.LogWarning("Could not stop frpc: " + e.GetType().Name); }
             finally
             {
-                forwarder?.Dispose();
-                forwarder = null;
-                if (sessionConfig != null)
+                process?.Dispose();
+                var config = sessionConfig;
+                sessionConfig = null;
+                if (config != null)
                 {
-                    try { File.Delete(sessionConfig); }
-                    catch (IOException e) { Plugin.LogSource.LogWarning(e.Message); }
-                    sessionConfig = null;
+                    try { File.Delete(config); }
+                    catch (Exception e) { Plugin.LogSource.LogWarning("Could not remove temporary FRP config: " + e.GetType().Name); }
                 }
             }
         }
 
         void OnApplicationQuit() => StopForwarder();
 
+        void OnDestroy()
+        {
+            StopForwarder();
+            EndJoin();
+            DropLookup();
+            if (panel != null && panel.Root) panel.Root.SetActive(false);
+        }
+
         void Update()
         {
             if (Time.realtimeSinceStartup < nextCheck) return;
             nextCheck = Time.realtimeSinceStartup + .2f;
-            if (lookup != null) Run(FinishLookup);
-            if (pending && (FrpPort.Address == null || Time.realtimeSinceStartup > FrpPort.Until))
-            {
-                pending = false;
-                if (FrpPort.Address != null && panel != null)
-                    panel.SetStatus("加入请求已超时，请重新打开联机菜单。");
-                FrpPort.Address = null;
-            }
+            Run(Tick);
+        }
+
+        void Tick()
+        {
+            var router = NetworkBigBoss.UNetRouter;
             if (listener != null)
             {
-                var active = NetworkBigBoss.UNetRouter;
-                if (!active || !active.isHost || active.connection?.Pointer != listener.Pointer)
+                if (!OwnsHost(router))
                 {
                     StopForwarder();
                     listener = null;
-                    if (panel != null) panel.SetStatus("房间已关闭。");
+                    hostRouter = IntPtr.Zero;
+                    notice = "房间已关闭。";
                 }
                 else if (forwarder != null && forwarder.HasExited)
                 {
-                    Plugin.LogSource.LogWarning("Saved FRP forwarder exited. The UDP room is still listening.");
+                    relayStatus?.Failed();
                     StopForwarder();
+                    Plugin.LogSource.LogWarning("frpc exited; LAN room remains open.");
                 }
             }
-            if (!Menu.IsMenuShown)
-            {
-                HidePanel();
-                return;
-            }
+
+            if (lookup != null) FinishLookup();
+            if (joining != null) WatchJoin(router, Time.realtimeSinceStartup);
+
+            bool active = listener != null || joining != null;
+            if (!Menu.IsMenuShown) { HidePanel(); return; }
             if (!menu) menu = UnityEngine.Object.FindObjectOfType<Menu>();
-            bool visible = menu && menu.IsNetworkingPanelOpen();
+            // Keep room actions reachable from the pause menu, including after the native
+            // Connect action closes its networking submenu.
+            bool visible = menu && (active || lookup != null || menu.IsNetworkingPanelOpen());
             if (visible && panel == null)
             {
                 var input = menu.rootNetConnectUI_ConnectIP;
                 if (!input || !input.textComponent) return;
                 panel = new RoomPanel(transform, input.textComponent.font,
-                    () => Run(Confirm), Cancel);
+                    () => Run(Confirm), CancelForm, () => Run(EndSession));
             }
             if (panel == null) return;
             if (!visible) { HidePanel(); return; }
             if (!panel.Root.activeSelf) panel.Root.SetActive(true);
-            var router = NetworkBigBoss.UNetRouter;
-            bool mine = listener != null && router && router.isHost &&
-                        router.connection?.Pointer == listener.Pointer;
 
-            bool busy = !router || router.isClient || router.host_hasClientConnected || pending || lookup != null;
-            panel.Host.interactable = panel.Join.interactable = panel.Confirm.interactable = !mine && !busy;
-            if (mine) panel.SetStatus("端口：" + listeningPort + " (UDP)");
+            if (listener != null)
+            {
+                var status = "本地 UDP：" + listeningPort;
+                status += "\n" + (relayStatus == null ? "未找到 FRP 配置；当前只监听本地 UDP。"
+                    : relayStatus.State == RelayState.Ready ? "FRP 已注册代理；朋友请填公网映射端口。"
+                    : relayStatus.State == RelayState.Failed ? "FRP 未就绪；请检查房主端转发配置和服务端。"
+                    : "FRP 正在注册代理…");
+                if (!string.IsNullOrEmpty(notice)) status += "\n" + notice;
+                panel.ShowSession("关闭房间", status, true);
+            }
+            else if (joining != null)
+            {
+                panel.ShowSession(joining.Cancelled ? "正在取消" : joining.TransportActive ? "离开联机" : "取消加入",
+                    joining.Cancelled ? "正在结束加入请求…" :
+                    (joining.TransportActive ? "联机目标：" : "正在加入：") + joining.Address + ":" + joining.Port,
+                    !joining.Cancelled);
+            }
+            else
+            {
+                bool busy = !router || router.isClient || router.host_hasClientConnected || lookup != null;
+                panel.ShowIdle(!busy, notice);
+            }
         }
+
+        bool OwnsHost(UNetRouter router) =>
+            router && router.Pointer == hostRouter && router.isHost && router.connection?.Pointer == listener?.Pointer;
 
         void Confirm()
         {
@@ -177,29 +265,41 @@ namespace KingdomFrp
             else if (panel.Joining) Join();
         }
 
-        void Cancel()
+        void CancelForm()
         {
-            lookup = null;
+            DropLookup();
+            notice = "";
             panel.ResetView();
+        }
+
+        void DropLookup()
+        {
+            var task = lookup;
+            lookup = null;
+            // DNS cannot always be cancelled by the runtime. Observe abandoned failures
+            // without letting a late result start another session.
+            if (task != null)
+                _ = task.ContinueWith(t => { _ = t.Exception; },
+                    CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
         }
 
         void HidePanel()
         {
             if (panel == null || !panel.Root.activeSelf) return;
-            Cancel();
+            if (listener == null && joining == null) CancelForm();
             panel.Root.SetActive(false);
         }
 
-        [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
+        [HideFromIl2Cpp]
         void Run(Action action)
         {
             try { action(); }
             catch (Exception e)
             {
-                FrpPort.Address = null;
-                pending = false;
                 Plugin.LogSource.LogError(e);
-                panel.SetStatus("操作失败：" + e.GetBaseException().Message);
+                notice = "操作失败：" + e.GetBaseException().Message;
+                if (panel != null) panel.SetStatus(notice);
             }
         }
 
@@ -207,12 +307,12 @@ namespace KingdomFrp
         {
             var router = NetworkBigBoss.UNetRouter;
             var boss = NetworkBigBoss.Instance;
-            if (!router || !boss || router.isClient || router.host_hasClientConnected || pending || listener != null) return;
+            if (!router || !boss || router.isClient || router.host_hasClientConnected || joining != null || lookup != null || listener != null) return;
 
             var port = Endpoint.Port(panel.LocalPort.text);
             if (!boss.joinAvailable)
             {
-                panel.SetStatus("当前场景暂不可加入，请进入岛屿后再试。");
+                notice = "当前场景暂不可加入，请进入岛屿后再试。";
                 return;
             }
 
@@ -230,16 +330,26 @@ namespace KingdomFrp
                 boss.Server_OnStart();
                 listeningPort = port;
                 listener = socket;
-                panel.ResetView();
-                panel.SetStatus("端口：" + listeningPort + " (UDP)");
-                // An existing relay profile is optional. A failed relay must not tear down the room.
+                hostRouter = router.Pointer;
+                relayStatus = null;
+                notice = "";
                 try { StartForwarder(); }
-                catch (Exception e) { StopForwarder(); Plugin.LogSource.LogWarning("FRP forwarder: " + e.Message); }
-                Plugin.LogSource.LogInfo($"FRP host listening on 0.0.0.0:{port}/udp");
+                catch (Exception e)
+                {
+                    StopForwarder();
+                    (relayStatus ??= new RelayStatus()).Failed();
+                    // Configuration and FRP logs can contain authentication tokens.
+                    Plugin.LogSource.LogWarning("FRP startup failed: " + e.GetType().Name);
+                    if (e is FormatException) notice = e.Message;
+                }
+                Plugin.LogSource.LogInfo($"KingdomFrp host listening on 0.0.0.0:{port}/udp");
+                panel.ShowSession("关闭房间", $"本地 UDP：{port}", true);
             }
             catch
             {
                 StopForwarder();
+                listener = null;
+                hostRouter = IntPtr.Zero;
                 if (attached) router.Disconnect(null, true);
                 else if (socket.IsCreated) socket.Dispose();
                 throw;
@@ -248,10 +358,12 @@ namespace KingdomFrp
 
         void Join()
         {
-            if (pending || lookup != null || listener != null || !menu.IsNetworkingPanelOpen()) return;
+            var router = NetworkBigBoss.UNetRouter;
+            if (joining != null || lookup != null || listener != null || !menu || !menu.IsNetworkingPanelOpen() ||
+                !router || router.isClient || router.host_hasClientConnected) return;
 
             var address = panel.Address.text.Trim();
-            if (!Endpoint.ValidServer(address)) throw new FormatException("请输入有效的 IP 地址。");
+            if (!Endpoint.ValidServer(address)) throw new FormatException("请输入有效的 IPv4 地址或域名。");
             var port = Endpoint.Port(panel.Port.text);
             panel.RememberJoin(address, port);
             if (IPAddress.TryParse(address, out var ip))
@@ -262,15 +374,15 @@ namespace KingdomFrp
             lookupPort = port;
             lookupUntil = Time.realtimeSinceStartup + 10;
             lookup = Dns.GetHostAddressesAsync(address);
-            panel.SetStatus("正在解析服务器地址…");
+            notice = "正在解析服务器地址…";
         }
 
         void FinishLookup()
         {
-            if (!menu || !menu.IsNetworkingPanelOpen() || Time.realtimeSinceStartup > lookupUntil)
+            if (!menu || !menu.IsNetworkingPanelOpen() || Time.realtimeSinceStartup >= lookupUntil)
             {
-                lookup = null;
-                panel.SetStatus("地址解析已取消或超时，可以重试。");
+                DropLookup();
+                notice = "地址解析已取消或超时，可以重试。";
                 return;
             }
             if (!lookup.IsCompleted) return;
@@ -281,18 +393,98 @@ namespace KingdomFrp
             Connect(ip, lookupPort);
         }
 
-        [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
+        [HideFromIl2Cpp]
         void Connect(IPAddress ip, ushort port)
         {
-            FrpPort.Port = port;
-            FrpPort.Address = ip.ToString();
-            FrpPort.Until = Time.realtimeSinceStartup + 45;
-            pending = true;
-            // The game's networking coroutine sets up the handshake and campaign transition.
-            menu.rootNetConnectUI_ConnectIP.text = FrpPort.Address;
-            menu.OnButtonDirectConnect();
-            panel.ResetView();
-            panel.SetStatus("正在请求加入 " + panel.Address.text);
+            var router = NetworkBigBoss.UNetRouter;
+            if (!router || router.isClient || router.host_hasClientConnected) return;
+            var attempt = new JoinAttempt(ip.ToString(), port, Time.realtimeSinceStartup + 45,
+                router.Pointer, router.connection?.Pointer ?? IntPtr.Zero);
+            joining = FrpPort.Current = attempt;
+            try
+            {
+                menu.rootNetConnectUI_ConnectIP.text = attempt.Address;
+                menu.OnButtonDirectConnect();
+                panel.ShowSession("取消加入", "正在加入：" + attempt.Address + ":" + attempt.Port, true);
+            }
+            catch
+            {
+                // If native dispatch already happened, keep the attempt owned until the
+                // next update can safely unwind the resulting connection.
+                attempt.Cancelled = true;
+                throw;
+            }
+        }
+
+        [HideFromIl2Cpp]
+        void WatchJoin(UNetRouter router, float now)
+        {
+            var attempt = joining;
+            var pointer = router ? router.Pointer : IntPtr.Zero;
+            var transport = router ? router.connection?.Pointer ?? IntPtr.Zero : IntPtr.Zero;
+            var owned = attempt.Owns(pointer, transport, router && router.isClient);
+            if (owned)
+            {
+                attempt.Transport = transport;
+                attempt.TransportActive = true;
+                if (!attempt.Cancelled) return;
+                router.intendedDisconnect = true;
+                router.Disconnect(null, true);
+                EndJoin();
+                notice = "已取消加入。";
+                return;
+            }
+            if (attempt.TransportActive || now >= attempt.Until)
+            {
+                EndJoin();
+                notice = attempt.Cancelled ? "已取消加入。" : attempt.TransportActive ? "联机已结束。" :
+                    "加入未建立。请检查对方游戏版本、UDP 防火墙和 FRP 公网端口。";
+            }
+        }
+
+        void EndJoin()
+        {
+            if (FrpPort.Current == joining) FrpPort.Current = null;
+            joining = null;
+        }
+
+        void EndSession()
+        {
+            var router = NetworkBigBoss.UNetRouter;
+            if (listener != null)
+            {
+                try
+                {
+                    if (OwnsHost(router))
+                    {
+                        router.intendedDisconnect = true;
+                        router.Disconnect(null, true);
+                    }
+                }
+                finally { StopForwarder(); }
+                listener = null;
+                hostRouter = IntPtr.Zero;
+                notice = "房间已关闭。";
+            }
+            else if (joining != null)
+            {
+                var attempt = joining;
+                var owned = router && attempt.Owns(router.Pointer, router.connection?.Pointer ?? IntPtr.Zero, router.isClient);
+                if (owned)
+                {
+                    router.intendedDisconnect = true;
+                    router.Disconnect(null, true);
+                    EndJoin();
+                    notice = "已离开联机。";
+                }
+                else
+                {
+                    // Guard a coroutine that has not created the transport yet; if it
+                    // dispatches late, WatchJoin disconnects only the owned connection.
+                    attempt.Cancelled = true;
+                }
+            }
+            if (listener == null && joining == null) panel.ResetView();
         }
     }
 }

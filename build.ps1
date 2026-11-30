@@ -14,7 +14,7 @@ $refs = foreach ($folder in @("$GameDir/dotnet", "$GameDir/BepInEx/core", $inter
 }
 $outDir = Join-Path $GameDir 'BepInEx/plugins/KingdomFrp'
 [void](New-Item $outDir -ItemType Directory -Force)
-dotnet $compiler /nologo /nostdlib+ /target:library /optimize+ "/out:$outDir/KingdomFrp.dll" @refs "$PSScriptRoot/Plugin.cs" "$PSScriptRoot/RoomPanel.cs" "$PSScriptRoot/Endpoint.cs"
+dotnet $compiler /nologo /nostdlib+ /target:library /optimize+ "/out:$outDir/KingdomFrp.dll" @refs "$PSScriptRoot/Plugin.cs" "$PSScriptRoot/RoomPanel.cs" "$PSScriptRoot/Endpoint.cs" "$PSScriptRoot/SessionState.cs"
 if ($LASTEXITCODE) { throw 'Compilation failed.' }
 
 

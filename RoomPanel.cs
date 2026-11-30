@@ -14,12 +14,15 @@ namespace KingdomFrp
         internal readonly GameObject Root;
         internal readonly InputField Address, Port, LocalPort;
         internal readonly Button Host, Join, Confirm;
-        readonly RectTransform choices, actions;
+        readonly RectTransform choices, actions, session;
+        readonly Text sessionTitle;
+        readonly Button sessionButton;
+        bool inSession;
         readonly Text status;
         readonly RectTransform fields, hostFields, panel;
         readonly Font font;
 
-        internal RoomPanel(Transform parent, Font menuFont, Action confirm, Action cancel)
+        internal RoomPanel(Transform parent, Font menuFont, Action confirm, Action cancel, Action endSession)
         {
             font = menuFont;
             Root = new GameObject("Kingdom FRP", Il2CppType.Of<RectTransform>());
@@ -43,6 +46,8 @@ namespace KingdomFrp
             actions = Rect(panel, "Form actions", 0, 76, 300, 44);
             Confirm = ButtonAt(actions, "确认", 12, 0, confirm);
             ButtonAt(actions, "取消", 153, 0, cancel);
+            session = Rect(panel, "Session actions", 0, 0, 300, 52);
+            sessionButton = ButtonAt(session, "关闭房间", 12, 10, endSession, out sessionTitle);
             fields = Rect(panel, "Join details", 12, 8, 276, 62);
             Label(fields, "IP", 0, 0, 180, 24, 15);
             Label(fields, "端口", 191, 0, 85, 24, 15);
@@ -54,7 +59,8 @@ namespace KingdomFrp
             LocalPort = Input(hostFields, "Local port", 0, 25, 276, 5);
             LocalPort.contentType = InputField.ContentType.IntegerNumber;
             LocalPort.text = RoomMenu.DefaultPort.ToString();
-            status = Label(panel, "", 12, 0, 276, 40, 15);
+            status = Label(panel, "", 12, 0, 276, 95, 15);
+            status.alignment = TextAnchor.UpperLeft;
             ResetView();
         }
 
@@ -63,6 +69,7 @@ namespace KingdomFrp
 
         internal void ResetView()
         {
+            inSession = false;
             fields.gameObject.SetActive(false);
             hostFields.gameObject.SetActive(false);
             SetStatus("");
@@ -100,15 +107,36 @@ namespace KingdomFrp
             }
         }
 
+        internal void ShowIdle(bool enabled, string message)
+        {
+            if (inSession) ResetView();
+            Host.interactable = Join.interactable = Confirm.interactable = enabled;
+            SetStatus(message);
+        }
+
+        internal void ShowSession(string title, string message, bool enabled)
+        {
+            if (!inSession)
+            {
+                fields.gameObject.SetActive(false);
+                hostFields.gameObject.SetActive(false);
+                inSession = true;
+            }
+            sessionTitle.text = title;
+            sessionButton.interactable = enabled;
+            SetStatus(message);
+        }
+
         internal void SetStatus(string value)
         {
             bool editing = Joining || Hosting;
-            choices.gameObject.SetActive(!editing);
-            actions.gameObject.SetActive(editing);
+            choices.gameObject.SetActive(!inSession && !editing);
+            actions.gameObject.SetActive(!inSession && editing);
+            session.gameObject.SetActive(inSession);
             var y = editing ? 116 : 50;
             status.text = value;
             status.rectTransform.anchoredPosition = new Vector2(12, -y);
-            panel.sizeDelta = new Vector2(300, y + (value.Length == 0 ? 6 : 44));
+            panel.sizeDelta = new Vector2(300, y + (value.Length == 0 ? 6 : inSession ? 100 : 54));
         }
 
         InputField Input(Transform parent, string name, int x, int y, int width, int limit)
@@ -146,14 +174,17 @@ namespace KingdomFrp
             return text;
         }
 
-        Button ButtonAt(Transform group, string title, int x, int y, Action action)
+        Button ButtonAt(Transform group, string title, int x, int y, Action action) =>
+            ButtonAt(group, title, x, y, action, out _);
+
+        Button ButtonAt(Transform group, string title, int x, int y, Action action, out Text label)
         {
             var r = Rect(group, title, x, y, 135, 36);
             var bg = r.gameObject.AddComponent<Image>();
             bg.color = new Color(.23f, .38f, .39f);
             var button = r.gameObject.AddComponent<Button>();
             button.targetGraphic = bg;
-            var label = Label(r, title, 0, 0, 135, 36, 17);
+            label = Label(r, title, 0, 0, 135, 36, 17);
             label.alignment = TextAnchor.MiddleCenter;
             button.onClick.AddListener((UnityAction)action);
             return button;
